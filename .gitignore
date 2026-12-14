@@ -1,0 +1,23 @@
+# Build & runtime outputs
+dist/
+*.obj
+*.res
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# Runtime logs & local device caches
+*.log
+*.log.*
+devices.json
+anc_state.json
+
+# Python / IDE
+__pycache__/
+*.py[cod]
+.vs/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
