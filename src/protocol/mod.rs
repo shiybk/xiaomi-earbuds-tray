@@ -75,6 +75,9 @@ pub struct HeadsetSnapshot {
     pub cap_multipoint: bool,
     pub game_via_cfg: bool,
     pub game_via_target: bool,
+    pub anc_via_cfg: bool,
+    pub anc_via_target: bool,
+    pub anc_cfg_len: u8,
 
     pub anc_mode: i32,    // 0=off, 1=anc, 2=transparent
     pub anc_level: i32,   // 0=balance, 1=light/comfort, 2=deep, 3=adaptive
@@ -113,6 +116,9 @@ impl Default for HeadsetSnapshot {
             cap_multipoint: false,
             game_via_cfg: false,
             game_via_target: false,
+            anc_via_cfg: false,
+            anc_via_target: false,
+            anc_cfg_len: 0,
             anc_mode: 1,
             anc_level: 0,
             trans_level: 0,

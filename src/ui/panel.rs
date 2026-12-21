@@ -41,8 +41,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, KillTimer,
-    LoadCursorW, LoadIconW, LoadImageW, PostMessageW, RegisterClassExW, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TrackPopupMenu,
+    LoadCursorW, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    TrackPopupMenu,
     UnhookWindowsHookEx, CW_USEDEFAULT, GWLP_USERDATA, HHOOK, HICON, HWND_TOPMOST, IDC_ARROW,
     IDI_APPLICATION, IMAGE_ICON, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSLLHOOKSTRUCT,
     SM_CXSMICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
@@ -1262,7 +1263,7 @@ impl PanelInner {
                 if register_hits {
                     self.hits.push(HitZone {
                         kind: HitKind::AncBadge,
-                        rect: rect_f(cx - 24.0, cy - 24.0, cx + 24.0, cy + 40.0),
+                        rect: rect_f(cx - 34.0, cy - 24.0, cx + 34.0, cy + 46.0),
                         index: i as i32,
                         dev_mac: 0,
                         interactive: true,
@@ -1830,7 +1831,7 @@ impl PanelInner {
                     if hz.circular {
                         let cx = (hz.rect.left + hz.rect.right) * 0.5;
                         let cy = (hz.rect.top + hz.rect.bottom) * 0.5;
-                        d2d.stroke_ellipse(cx, cy - 8.0, 24.5, 24.5, theme.focus_ring, 2.0);
+                        d2d.stroke_ellipse(cx, cy - 11.0, 24.5, 24.5, theme.focus_ring, 2.0);
                     } else {
                         d2d.stroke_round_rect(inflate_rect(hz.rect, 2.0), 12.0, theme.focus_ring, 2.0);
                     }
@@ -1870,6 +1871,10 @@ impl PanelInner {
 
         self.sync_targets(&hs, &au, paired.len());
         let card_h = self.height_spring.pos.max(160.0);
+        let needed_h = card_h.max(self.height_spring.target);
+        if needed_h > self.canvas_h_dip {
+            self.canvas_h_dip = needed_h;
+        }
 
         let scale = self.dpi / 96.0;
         let pad = (Metrics::SHADOW_PAD * scale).round() as i32;
@@ -2407,11 +2412,12 @@ impl PanelInner {
             }
             HitKind::AncBadge if live => {
                 let mode = Self::idx_to_anc_mode(hz.index);
-                let lv = if mode == 2 { hs.trans_level } else { hs.anc_level };
-                self.cbs
-                    .link
-                    .borrow()
-                    .set_anc_mode(mode, lv, hs.cap_anc_level);
+                let lv = match mode {
+                    1 => hs.anc_level,
+                    2 => hs.trans_level,
+                    _ => 0,
+                };
+                self.cbs.link.borrow().set_anc_mode(mode, lv, false);
                 {
                     let mut cfg = self.cbs.cfg.borrow_mut();
                     cfg.anc_mode = mode;
@@ -2609,6 +2615,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         WM_APP_CMD_RESULT => {
+            let hs = inner.cbs.link.borrow().get_snapshot();
+            {
+                let mut cfg = inner.cbs.cfg.borrow_mut();
+                cfg.anc_mode = hs.anc_mode;
+                cfg.anc_level = hs.anc_level;
+                cfg.trans_level = hs.trans_level;
+                save_anc_state(&cfg);
+            }
             if wp.0 == 0 {
                 inner.shaking = true;
                 inner.shake_start_ms = steady_ms();
@@ -2837,6 +2851,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
                 inner.tray_added = false;
             }
+            PostQuitMessage(0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),

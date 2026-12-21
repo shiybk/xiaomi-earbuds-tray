@@ -7,9 +7,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Networking::WinSock::{
     closesocket, recv, WSACloseEvent, WSACreateEvent, WSAEnumNetworkEvents, WSAEventSelect,
-    WSAStartup, WSAWaitForMultipleEvents, FD_CLOSE, FD_READ, INVALID_SOCKET, SEND_RECV_FLAGS,
-    SOCKET, WSADATA, WSAEHOSTDOWN, WSAEHOSTUNREACH, WSAENETUNREACH, WSAETIMEDOUT,
-    WSANETWORKEVENTS, WSA_INVALID_EVENT,
+    WSAGetLastError, WSAStartup, WSAWaitForMultipleEvents, FD_CLOSE, FD_READ, INVALID_SOCKET,
+    SEND_RECV_FLAGS, SOCKET, WSADATA, WSAEHOSTDOWN, WSAEHOSTUNREACH, WSAENETUNREACH, WSAETIMEDOUT,
+    WSAEWOULDBLOCK, WSANETWORKEVENTS, WSA_INVALID_EVENT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::{
@@ -22,8 +22,8 @@ use crate::common::{
 };
 use crate::config::{invalidate_device_cache, log_line, save_device_cache, PersistedConfig};
 use crate::protocol::aivs::{
-    apply_aivs_frame, build_query_configs, build_query_target_info, build_set_anc_mode,
-    build_set_eq_mode, build_set_game_mode, build_set_multipoint, AivsStreamParser,
+    apply_aivs_frame, build_query_configs, build_query_target_info, build_set_anc_mode_ext,
+    build_set_eq_mode, build_set_game_mode, build_set_multipoint, AivsFrame, AivsStreamParser,
 };
 use crate::protocol::gfps::{apply_gfps_packet, GfpsStreamParser};
 use crate::protocol::{transport_label, HeadsetSnapshot, LinkState, PairedDevice, TransportKind};
@@ -74,6 +74,161 @@ enum OutgoingCmd {
     SetEq { eq: i32 },
     SetGame { on: bool },
     SetMultipoint { on: bool },
+}
+
+#[derive(Clone, Copy)]
+struct PendingAnc {
+    seq: u8,
+    mode: i32,
+    level: i32,
+    is_level_cmd: bool,
+    sent_via_cfg: bool,
+    tried_fallback: bool,
+    prev: (i32, i32, i32), // (anc_mode, anc_level, trans_level)
+    deadline_ms: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_aivs_frames<F: FnMut() -> u8>(
+    inner: &EngineInner,
+    active_transport: TransportKind,
+    ble: &BleGattSession,
+    sock: SOCKET,
+    frames: &[AivsFrame],
+    next_seq: &mut F,
+    missed_polls: &mut i32,
+    poll_pending: &mut bool,
+    confirmed_anc: &mut (i32, i32, i32),
+    pending_anc: &mut Option<PendingAnc>,
+) {
+    let send_bytes = |pkt: &[u8]| -> bool {
+        if active_transport == TransportKind::AivsBle {
+            ble.send_frame(pkt)
+        } else if sock != INVALID_SOCKET {
+            send_all_rfcomm(sock, pkt)
+        } else {
+            false
+        }
+    };
+
+    let mut any_changed = false;
+    let mut batt_log = None;
+    for f in frames {
+        *missed_polls = 0;
+        if f.opcode == 0x02 {
+            *poll_pending = false;
+        }
+        let (r, ack, cur_anc, anc_via_target, anc_via_cfg, anc_cfg_len) = {
+            let mut g = inner.state.lock().unwrap();
+            let res = apply_aivs_frame(&mut g.snap, f);
+            if res.0.got_battery || res.0.changed {
+                g.snap.updated_ms = now_ms();
+            }
+            if res.0.got_battery && res.0.changed {
+                batt_log = Some((g.snap.clone(), f.opcode));
+            }
+            (
+                res.0,
+                res.1,
+                (g.snap.anc_mode, g.snap.anc_level, g.snap.trans_level),
+                g.snap.anc_via_target,
+                g.snap.anc_via_cfg,
+                g.snap.anc_cfg_len,
+            )
+        };
+        if let Some(ack_pkt) = ack {
+            let _ = send_bytes(&ack_pkt);
+        }
+        if r.changed {
+            any_changed = true;
+        }
+        if r.anc_updated {
+            *confirmed_anc = cur_anc;
+            if let Some(pa) = *pending_anc {
+                if f.opcode == 0xF4 || cur_anc.0 == pa.mode {
+                    *pending_anc = None;
+                    inner.post_snap_changed(Some((true, cur_anc.0)));
+                    any_changed = false;
+                }
+            }
+        } else if let Some(mut pa) = *pending_anc {
+            let expected_op = if pa.sent_via_cfg { 0xF2 } else { 0x08 };
+            if r.write_ack_ok && (r.ack_seq == pa.seq || r.ack_opcode == expected_op) {
+                {
+                    let mut g = inner.state.lock().unwrap();
+                    g.snap.anc_mode = pa.mode;
+                    if pa.is_level_cmd {
+                        if pa.mode == 1 {
+                            g.snap.anc_level = pa.level;
+                        } else if pa.mode == 2 {
+                            g.snap.trans_level = pa.level;
+                        }
+                    }
+                    g.snap.updated_ms = now_ms();
+                    *confirmed_anc = (g.snap.anc_mode, g.snap.anc_level, g.snap.trans_level);
+                }
+                *pending_anc = None;
+                inner.post_snap_changed(Some((true, pa.mode)));
+                any_changed = false;
+            } else if let Some(err) = r.write_ack_err {
+                if r.ack_seq == pa.seq {
+                    let can_fallback = !pa.is_level_cmd
+                        && !pa.tried_fallback
+                        && ((pa.sent_via_cfg && anc_via_target)
+                            || (!pa.sent_via_cfg && anc_via_cfg)
+                            || !anc_via_cfg);
+                    if can_fallback && !pa.is_level_cmd && !pa.tried_fallback {
+                        pa.sent_via_cfg = !pa.sent_via_cfg;
+                        pa.tried_fallback = true;
+                        pa.seq = next_seq();
+                        pa.deadline_ms = now_ms() + 1400;
+                        let fb = build_set_anc_mode_ext(
+                            pa.seq,
+                            pa.mode,
+                            pa.level,
+                            pa.sent_via_cfg,
+                            anc_cfg_len == 1,
+                        );
+                        log_line(&format!(
+                            "降噪指令应答 err=0x{:02X}，切换备用协议 op=0x{:02X} 重试",
+                            err,
+                            if pa.sent_via_cfg { 0xF2 } else { 0x08 }
+                        ));
+                        if send_bytes(&fb) {
+                            *pending_anc = Some(pa);
+                        } else {
+                            {
+                                let mut g = inner.state.lock().unwrap();
+                                g.snap.anc_mode = pa.prev.0;
+                                g.snap.anc_level = pa.prev.1;
+                                g.snap.trans_level = pa.prev.2;
+                            }
+                            *pending_anc = None;
+                            inner.post_snap_changed(Some((false, pa.prev.0)));
+                            any_changed = false;
+                        }
+                    } else {
+                        {
+                            let mut g = inner.state.lock().unwrap();
+                            g.snap.anc_mode = pa.prev.0;
+                            g.snap.anc_level = pa.prev.1;
+                            g.snap.trans_level = pa.prev.2;
+                        }
+                        *pending_anc = None;
+                        log_line(&format!("降噪模式切换失败 err=0x{:02X}，已回滚", err));
+                        inner.post_snap_changed(Some((false, pa.prev.0)));
+                        any_changed = false;
+                    }
+                }
+            }
+        }
+    }
+    if let Some((snap_cp, op)) = batt_log {
+        log_battery(&snap_cp, if op == 0x0E { "push" } else { "poll" });
+    }
+    if any_changed {
+        inner.post_snap_changed(None);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -251,46 +406,60 @@ impl BluetoothLink {
     }
 
     pub fn set_anc_mode(&self, mode: i32, level: i32, use_cfg: bool) {
-        self.inner
-            .state
-            .lock()
-            .unwrap()
-            .tx_queue
-            .push_back(OutgoingCmd::SetAnc {
-                mode,
+        let m = mode.clamp(0, 2);
+        {
+            let mut g = self.inner.state.lock().unwrap();
+            g.tx_queue
+                .retain(|c| !matches!(c, OutgoingCmd::SetAnc { .. }));
+            if g.snap.state == LinkState::Live {
+                g.snap.anc_mode = m;
+                if use_cfg {
+                    if m == 1 {
+                        g.snap.anc_level = level;
+                    } else if m == 2 {
+                        g.snap.trans_level = level;
+                    }
+                }
+            }
+            g.tx_queue.push_back(OutgoingCmd::SetAnc {
+                mode: m,
                 level,
                 use_cfg,
             });
+        }
         self.inner.handles.lock().unwrap().wake();
     }
 
     pub fn set_eq_mode(&self, eq: i32) {
-        self.inner
-            .state
-            .lock()
-            .unwrap()
-            .tx_queue
-            .push_back(OutgoingCmd::SetEq { eq });
+        {
+            let mut g = self.inner.state.lock().unwrap();
+            if g.snap.state == LinkState::Live {
+                g.snap.eq_mode = eq;
+            }
+            g.tx_queue.push_back(OutgoingCmd::SetEq { eq });
+        }
         self.inner.handles.lock().unwrap().wake();
     }
 
     pub fn set_game_mode(&self, on: bool) {
-        self.inner
-            .state
-            .lock()
-            .unwrap()
-            .tx_queue
-            .push_back(OutgoingCmd::SetGame { on });
+        {
+            let mut g = self.inner.state.lock().unwrap();
+            if g.snap.state == LinkState::Live {
+                g.snap.game_mode = on;
+            }
+            g.tx_queue.push_back(OutgoingCmd::SetGame { on });
+        }
         self.inner.handles.lock().unwrap().wake();
     }
 
     pub fn set_multipoint(&self, on: bool) {
-        self.inner
-            .state
-            .lock()
-            .unwrap()
-            .tx_queue
-            .push_back(OutgoingCmd::SetMultipoint { on });
+        {
+            let mut g = self.inner.state.lock().unwrap();
+            if g.snap.state == LinkState::Live {
+                g.snap.multipoint = on;
+            }
+            g.tx_queue.push_back(OutgoingCmd::SetMultipoint { on });
+        }
         self.inner.handles.lock().unwrap().wake();
     }
 
@@ -399,9 +568,11 @@ fn run_engine(inner: Arc<EngineInner>) {
     let mut poll_sent_ms = 0i64;
     let mut poll_pending = false;
     let mut missed_polls = 0i32;
-    let mut pending_anc = false;
-    let mut pending_anc_mode = -1i32;
-    let mut pending_anc_deadline = 0i64;
+    let mut confirmed_anc = {
+        let g = inner.state.lock().unwrap();
+        (g.snap.anc_mode, g.snap.anc_level, g.snap.trans_level)
+    };
+    let mut pending_anc: Option<PendingAnc> = None;
 
     macro_rules! close_active {
         () => {{
@@ -418,6 +589,7 @@ fn run_engine(inner: Arc<EngineInner>) {
                 ble.close();
             }
             active_transport = TransportKind::None;
+            pending_anc = None;
             aivs_parser.clear();
             gfps_parser.clear();
         }};
@@ -538,6 +710,9 @@ fn run_engine(inner: Arc<EngineInner>) {
             cand.cap_multipoint = false;
             cand.game_via_cfg = false;
             cand.game_via_target = false;
+            cand.anc_via_cfg = false;
+            cand.anc_via_target = false;
+            cand.anc_cfg_len = 0;
             cand.codec_name.clear();
             cand.fw_ver.clear();
 
@@ -747,6 +922,7 @@ fn run_engine(inner: Arc<EngineInner>) {
             cand.state = LinkState::Live;
             cand.updated_ms = now_ms();
             let snap_log = cand.clone();
+            confirmed_anc = (cand.anc_mode, cand.anc_level, cand.trans_level);
             {
                 let mut g = inner.state.lock().unwrap();
                 g.snap = cand;
@@ -809,12 +985,18 @@ fn run_engine(inner: Arc<EngineInner>) {
 
         // Drain outgoing commands
         while !inner.stop_flag.load(Ordering::SeqCst) {
-            let (cmd, via_cfg) = {
+            let (cmd, via_cfg, anc_via_target, anc_via_cfg, anc_cfg_len) = {
                 let mut g = inner.state.lock().unwrap();
                 let Some(cmd) = g.tx_queue.pop_front() else {
                     break;
                 };
-                (cmd, g.snap.game_via_cfg)
+                (
+                    cmd,
+                    g.snap.game_via_cfg,
+                    g.snap.anc_via_target,
+                    g.snap.anc_via_cfg,
+                    g.snap.anc_cfg_len,
+                )
             };
             if !matches!(
                 active_transport,
@@ -829,19 +1011,45 @@ fn run_engine(inner: Arc<EngineInner>) {
                     level,
                     use_cfg,
                 } => {
-                    pending_anc = true;
-                    pending_anc_mode = mode;
-                    pending_anc_deadline = now_ms() + 1400;
-                    build_set_anc_mode(next_seq(), mode, level, use_cfg)
+                    let sent_via_cfg = if use_cfg {
+                        true
+                    } else if anc_via_target || !anc_via_cfg {
+                        false
+                    } else {
+                        true
+                    };
+                    let prev = pending_anc.map(|p| p.prev).unwrap_or(confirmed_anc);
+                    let s = next_seq();
+                    pending_anc = Some(PendingAnc {
+                        seq: s,
+                        mode,
+                        level,
+                        is_level_cmd: use_cfg,
+                        sent_via_cfg,
+                        tried_fallback: false,
+                        prev,
+                        deadline_ms: now_ms() + 1400,
+                    });
+                    log_line(&format!(
+                        "切换降噪模式 -> mode={} lv={} (op=0x{:02X})",
+                        mode,
+                        level,
+                        if sent_via_cfg { 0xF2 } else { 0x08 }
+                    ));
+                    build_set_anc_mode_ext(s, mode, level, sent_via_cfg, anc_cfg_len == 1)
                 }
                 OutgoingCmd::SetEq { eq } => build_set_eq_mode(next_seq(), eq),
                 OutgoingCmd::SetGame { on } => build_set_game_mode(next_seq(), on, via_cfg),
                 OutgoingCmd::SetMultipoint { on } => build_set_multipoint(next_seq(), on),
             };
             if !frame.is_empty() && !send_bytes(active_transport, &ble, sock, &frame) {
-                if pending_anc {
-                    pending_anc = false;
-                    inner.post_snap_changed(Some((false, pending_anc_mode)));
+                if let Some(pa) = pending_anc.take() {
+                    let mut g = inner.state.lock().unwrap();
+                    g.snap.anc_mode = pa.prev.0;
+                    g.snap.anc_level = pa.prev.1;
+                    g.snap.trans_level = pa.prev.2;
+                    drop(g);
+                    inner.post_snap_changed(Some((false, pa.prev.0)));
                 }
                 close_active!();
                 break;
@@ -886,8 +1094,8 @@ fn run_engine(inner: Arc<EngineInner>) {
             if poll_pending {
                 rem = rem.min((poll_sent_ms + 6000) - now);
             }
-            if pending_anc {
-                rem = rem.min(pending_anc_deadline - now);
+            if let Some(pa) = pending_anc {
+                rem = rem.min(pa.deadline_ms - now);
             }
             rem.max(50) as u32
         } else {
@@ -905,50 +1113,32 @@ fn run_engine(inner: Arc<EngineInner>) {
                 if (ne.lNetworkEvents & FD_READ as i32) != 0 {
                     let mut rbuf = [0u8; 4096];
                     let n = unsafe { recv(sock, &mut rbuf, SEND_RECV_FLAGS(0)) };
-                    if n <= 0 {
+                    if n == 0 {
                         log_line("蓝牙连接已断开（对端关闭）");
                         close_active!();
                         continue;
                     }
-                    if active_transport == TransportKind::AivsRfcomm {
+                    if n < 0 {
+                        let wsa_err = unsafe { WSAGetLastError() };
+                        if wsa_err != WSAEWOULDBLOCK {
+                            log_line(&format!("蓝牙接收错误 err={}", wsa_err.0));
+                            close_active!();
+                            continue;
+                        }
+                    } else if active_transport == TransportKind::AivsRfcomm {
                         let frames = aivs_parser.feed(&rbuf[..n as usize]);
-                        let mut any_changed = false;
-                        let mut batt_log = None;
-                        for f in frames {
-                            missed_polls = 0;
-                            if f.opcode == 0x02 {
-                                poll_pending = false;
-                            }
-                            let (r, ack) = {
-                                let mut g = inner.state.lock().unwrap();
-                                let res = apply_aivs_frame(&mut g.snap, &f);
-                                if res.0.got_battery || res.0.changed {
-                                    g.snap.updated_ms = now_ms();
-                                }
-                                if res.0.got_battery && res.0.changed {
-                                    batt_log = Some((g.snap.clone(), f.opcode));
-                                }
-                                res
-                            };
-                            if let Some(ack_pkt) = ack {
-                                let _ = send_bytes(active_transport, &ble, sock, &ack_pkt);
-                            }
-                            if r.changed {
-                                any_changed = true;
-                            }
-                            if pending_anc && (r.anc_updated || r.write_ack_ok) {
-                                let cur_anc = inner.state.lock().unwrap().snap.anc_mode;
-                                pending_anc = false;
-                                inner.post_snap_changed(Some((true, cur_anc)));
-                                any_changed = false;
-                            }
-                        }
-                        if let Some((snap_cp, op)) = batt_log {
-                            log_battery(&snap_cp, if op == 0x0E { "push" } else { "poll" });
-                        }
-                        if any_changed {
-                            inner.post_snap_changed(None);
-                        }
+                        process_aivs_frames(
+                            &inner,
+                            active_transport,
+                            &ble,
+                            sock,
+                            &frames,
+                            &mut next_seq,
+                            &mut missed_polls,
+                            &mut poll_pending,
+                            &mut confirmed_anc,
+                            &mut pending_anc,
+                        );
                     } else if active_transport == TransportKind::GfpsRfcomm {
                         let pkts = gfps_parser.feed(&rbuf[..n as usize]);
                         let mut any_changed = false;
@@ -983,42 +1173,18 @@ fn run_engine(inner: Arc<EngineInner>) {
             let rx = ble.pop_received();
             if !rx.is_empty() {
                 let frames = aivs_parser.feed(&rx);
-                let mut any_changed = false;
-                let mut batt_log = None;
-                for f in frames {
-                    missed_polls = 0;
-                    if f.opcode == 0x02 {
-                        poll_pending = false;
-                    }
-                    let (r, ack) = {
-                        let mut g = inner.state.lock().unwrap();
-                        let res = apply_aivs_frame(&mut g.snap, &f);
-                        if res.0.got_battery || res.0.changed {
-                            g.snap.updated_ms = now_ms();
-                        }
-                        if res.0.got_battery && res.0.changed {
-                            batt_log = Some((g.snap.clone(), f.opcode));
-                        }
-                        res
-                    };
-                    if let Some(ack_pkt) = ack {
-                        let _ = send_bytes(active_transport, &ble, sock, &ack_pkt);
-                    }
-                    if r.changed {
-                        any_changed = true;
-                    }
-                    if pending_anc && (r.anc_updated || r.write_ack_ok) {
-                        pending_anc = false;
-                        inner.post_snap_changed(Some((true, pending_anc_mode)));
-                        any_changed = false;
-                    }
-                }
-                if let Some((snap_cp, op)) = batt_log {
-                    log_battery(&snap_cp, if op == 0x0E { "push" } else { "poll" });
-                }
-                if any_changed {
-                    inner.post_snap_changed(None);
-                }
+                process_aivs_frames(
+                    &inner,
+                    active_transport,
+                    &ble,
+                    sock,
+                    &frames,
+                    &mut next_seq,
+                    &mut missed_polls,
+                    &mut poll_pending,
+                    &mut confirmed_anc,
+                    &mut pending_anc,
+                );
             }
         } else {
             unsafe {
@@ -1027,9 +1193,54 @@ fn run_engine(inner: Arc<EngineInner>) {
         }
 
         let now = now_ms();
-        if pending_anc && now >= pending_anc_deadline {
-            pending_anc = false;
-            inner.post_snap_changed(Some((false, pending_anc_mode)));
+        if let Some(mut pa) = pending_anc {
+            if now >= pa.deadline_ms {
+                let (anc_via_target, anc_via_cfg, anc_cfg_len) = {
+                    let g = inner.state.lock().unwrap();
+                    (g.snap.anc_via_target, g.snap.anc_via_cfg, g.snap.anc_cfg_len)
+                };
+                let can_fallback = !pa.is_level_cmd
+                    && !pa.tried_fallback
+                    && ((pa.sent_via_cfg && anc_via_target)
+                        || (!pa.sent_via_cfg && anc_via_cfg));
+                if can_fallback {
+                    pa.sent_via_cfg = !pa.sent_via_cfg;
+                    pa.tried_fallback = true;
+                    pa.seq = next_seq();
+                    pa.deadline_ms = now + 1400;
+                    let fb = build_set_anc_mode_ext(
+                        pa.seq,
+                        pa.mode,
+                        pa.level,
+                        pa.sent_via_cfg,
+                        anc_cfg_len == 1,
+                    );
+                    log_line(&format!(
+                        "降噪指令超时，切换备用协议 op=0x{:02X} 重试",
+                        if pa.sent_via_cfg { 0xF2 } else { 0x08 }
+                    ));
+                    if send_bytes(active_transport, &ble, sock, &fb) {
+                        pending_anc = Some(pa);
+                    } else {
+                        pending_anc = None;
+                        let mut g = inner.state.lock().unwrap();
+                        g.snap.anc_mode = pa.prev.0;
+                        g.snap.anc_level = pa.prev.1;
+                        g.snap.trans_level = pa.prev.2;
+                        drop(g);
+                        inner.post_snap_changed(Some((false, pa.prev.0)));
+                    }
+                } else {
+                    pending_anc = None;
+                    let mut g = inner.state.lock().unwrap();
+                    g.snap.anc_mode = pa.prev.0;
+                    g.snap.anc_level = pa.prev.1;
+                    g.snap.trans_level = pa.prev.2;
+                    drop(g);
+                    log_line("降噪模式切换超时无应答，已回滚");
+                    inner.post_snap_changed(Some((false, pa.prev.0)));
+                }
+            }
         }
         if poll_pending && now - poll_sent_ms > 6000 {
             poll_pending = false;

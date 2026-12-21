@@ -15,7 +15,9 @@ pub struct AivsApplyResult {
     pub is_target_info: bool,
     pub is_config_resp: bool,
     pub write_ack_ok: bool,
+    pub write_ack_err: Option<u8>,
     pub ack_seq: u8,
+    pub ack_opcode: u8,
 }
 
 pub fn decode_batt_byte(b: u8) -> (i32, bool) {
@@ -160,14 +162,28 @@ pub fn build_query_configs(seq: u8) -> Vec<u8> {
     build_aivs_frame(0xC4, 0xF3, seq, &[0x00, 0x0B, 0x00, 0x07, 0x00, 0x2F, 0x00, 0x04])
 }
 
-pub fn build_set_anc_mode(seq: u8, mode: i32, level: i32, use_cfg: bool) -> Vec<u8> {
+pub fn build_set_anc_mode_ext(
+    seq: u8,
+    mode: i32,
+    level: i32,
+    use_cfg: bool,
+    cfg_1byte: bool,
+) -> Vec<u8> {
     let m = mode.clamp(0, 2) as u8;
     if use_cfg {
-        let lv = level.clamp(0, 5) as u8;
-        build_aivs_frame(0xC4, 0xF2, seq, &[0x04, 0x00, 0x0B, m, lv])
+        if cfg_1byte {
+            build_aivs_frame(0xC4, 0xF2, seq, &[0x03, 0x00, 0x0B, m])
+        } else {
+            let lv = if m == 0 { 0 } else { level.clamp(0, 5) as u8 };
+            build_aivs_frame(0xC4, 0xF2, seq, &[0x04, 0x00, 0x0B, m, lv])
+        }
     } else {
         build_aivs_frame(0xC4, 0x08, seq, &[0x02, 0x04, m])
     }
+}
+
+pub fn build_set_anc_mode(seq: u8, mode: i32, level: i32, use_cfg: bool) -> Vec<u8> {
+    build_set_anc_mode_ext(seq, mode, level, use_cfg, false)
 }
 
 pub fn build_set_eq_mode(seq: u8, eq: i32) -> Vec<u8> {
@@ -247,8 +263,9 @@ pub fn apply_aivs_frame(snap: &mut HeadsetSnapshot, f: &AivsFrame) -> (AivsApply
                     }
                 }
                 0x04 => {
-                    if !snap.cap_anc {
+                    if !snap.cap_anc || !snap.anc_via_target {
                         snap.cap_anc = true;
+                        snap.anc_via_target = true;
                         res.changed = true;
                     }
                 }
@@ -289,10 +306,15 @@ pub fn apply_aivs_frame(snap: &mut HeadsetSnapshot, f: &AivsFrame) -> (AivsApply
         return (res, None);
     }
 
-    if (f.opcode == 0x08 || f.opcode == 0xF2) && (f.typ & 0x80) == 0 && pl.len() >= 2 {
+    if (f.opcode == 0x08 || f.opcode == 0xF2) && (f.typ & 0x80) == 0 && !pl.is_empty() {
+        res.ack_opcode = f.opcode;
+        if pl.len() >= 2 {
+            res.ack_seq = pl[1];
+        }
         if pl[0] == 0x00 {
             res.write_ack_ok = true;
-            res.ack_seq = pl[1];
+        } else {
+            res.write_ack_err = Some(pl[0]);
         }
         return (res, None);
     }
@@ -326,6 +348,8 @@ pub fn apply_aivs_frame(snap: &mut HeadsetSnapshot, f: &AivsFrame) -> (AivsApply
             match id {
                 0x000B if !val.is_empty() => {
                     let mode = val[0] as i32;
+                    snap.anc_via_cfg = true;
+                    snap.anc_cfg_len = val.len().min(2) as u8;
                     if !snap.cap_anc || snap.anc_mode != mode {
                         snap.cap_anc = true;
                         snap.anc_mode = mode;
@@ -448,6 +472,7 @@ mod tests {
         assert!(!snap.chg_l && snap.chg_r && !snap.chg_c);
         assert_eq!(snap.codec_name, "AAC");
         assert!(snap.cap_anc);
+        assert!(snap.anc_via_target);
     }
 
     #[test]
@@ -463,6 +488,54 @@ mod tests {
         assert!(r.anc_updated && r.changed);
         assert_eq!(snap.anc_mode, 2);
         assert_eq!(snap.trans_level, 1);
+        assert!(snap.anc_via_cfg);
+        assert_eq!(snap.anc_cfg_len, 2);
         assert_eq!(ack, Some(build_aivs_frame(0x04, 0xF4, 0x00, &[0x12])));
+    }
+
+    #[test]
+    fn set_anc_mode_rcsp_and_cfg_variants() {
+        assert_eq!(
+            build_set_anc_mode(0x41, 1, 2, false),
+            build_aivs_frame(0xC4, 0x08, 0x41, &[0x02, 0x04, 0x01])
+        );
+        assert_eq!(
+            build_set_anc_mode(0x42, 0, 2, false),
+            build_aivs_frame(0xC4, 0x08, 0x42, &[0x02, 0x04, 0x00])
+        );
+        assert_eq!(
+            build_set_anc_mode_ext(0x43, 0, 2, true, false),
+            build_aivs_frame(0xC4, 0xF2, 0x43, &[0x04, 0x00, 0x0B, 0x00, 0x00])
+        );
+        assert_eq!(
+            build_set_anc_mode_ext(0x44, 2, 1, true, true),
+            build_aivs_frame(0xC4, 0xF2, 0x44, &[0x03, 0x00, 0x0B, 0x02])
+        );
+    }
+
+    #[test]
+    fn write_ack_and_nack_parsed() {
+        let mut snap = HeadsetSnapshot::default();
+        let ok_frame = AivsFrame {
+            typ: 0x04,
+            opcode: 0x08,
+            payload: vec![0x00, 0x41],
+        };
+        let (r_ok, _) = apply_aivs_frame(&mut snap, &ok_frame);
+        assert!(r_ok.write_ack_ok);
+        assert_eq!(r_ok.write_ack_err, None);
+        assert_eq!(r_ok.ack_seq, 0x41);
+        assert_eq!(r_ok.ack_opcode, 0x08);
+
+        let err_frame = AivsFrame {
+            typ: 0x04,
+            opcode: 0xF2,
+            payload: vec![0x02, 0x42],
+        };
+        let (r_err, _) = apply_aivs_frame(&mut snap, &err_frame);
+        assert!(!r_err.write_ack_ok);
+        assert_eq!(r_err.write_ack_err, Some(0x02));
+        assert_eq!(r_err.ack_seq, 0x42);
+        assert_eq!(r_err.ack_opcode, 0xF2);
     }
 }
